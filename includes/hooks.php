@@ -48,6 +48,12 @@ final class Runtime
 
     /** @var bool False when Novamira's main file had already run when Nova Gate loaded. */
     public static bool $early = true;
+
+    /**
+     * @var bool True once a late REST prefix change showed that this request is not the
+     *           one-time link route it looked like at load time (fx-12). Never reset.
+     */
+    public static bool $link_revoked = false;
 }
 
 /**
@@ -68,8 +74,16 @@ function boot(bool $early): void
         add_action('delete_option_' . $option, __NAMESPACE__ . '\\reset_state');
     }
 
+    // v2-c1: the last key removed makes the gate inactive; no stale cached switch may stay behind.
+    add_action('delete_option_' . OPTION_KEYS, __NAMESPACE__ . '\\forget_switch_cache_if_inactive');
+    add_action('delete_option_' . OPTION_KEY_HASH, __NAMESPACE__ . '\\forget_switch_cache_if_inactive');
+
     add_action('init', __NAMESPACE__ . '\\self_heal');
     add_action('rest_api_init', __NAMESPACE__ . '\\register_routes');
+    // fx-12: once later plugins and the theme have loaded, and again before WordPress serves
+    // a REST request (rest_api_loaded runs at parse_request priority 10).
+    add_action('init', __NAMESPACE__ . '\\recheck_link_route', PHP_INT_MIN);
+    add_action('parse_request', __NAMESPACE__ . '\\recheck_link_route', PHP_INT_MIN);
 
     register_deactivation_hook(NOVA_GATE_FILE, __NAMESPACE__ . '\\on_deactivate');
 
@@ -233,7 +247,7 @@ function state(): string
         // A matching hash alone is insufficient after a failed fresh block check.
         $ctx['header']     = Runtime::$key_header === 'ok' ? key_header() : null;
         $ctx['blocked']    = Runtime::$key_header === 'blocked';
-        $ctx['route']      = Gate::resolve_route($_SERVER, $_GET, $_POST, home_path(), rest_get_url_prefix());
+        $ctx['route']      = Runtime::$link_revoked ? null : Gate::resolve_route($_SERVER, $_GET, $_POST, home_path(), rest_get_url_prefix());
         $ctx['open_until'] = open_until();
         $ctx['now']        = time();
     }
@@ -246,6 +260,24 @@ function state(): string
 function reset_state(): void
 {
     Runtime::$state = null;
+}
+
+/**
+ * fx-12: the route was resolved when Nova Gate loaded. A plugin that loads later can still
+ * change the REST prefix (rest_url_prefix filter), so a path that looked like a one-time
+ * link may not be a REST request at all. Resolve it again with the prefix as it is now; if
+ * it is no longer a link route, this request is locked from here on (fail closed).
+ */
+function recheck_link_route(): void
+{
+    if (Runtime::$link_revoked || state() !== Gate::OPEN_LINK) {
+        return;
+    }
+    $route = Gate::resolve_route($_SERVER, $_GET, $_POST, home_path(), rest_get_url_prefix());
+    if (!Gate::is_link_route($route)) {
+        Runtime::$link_revoked = true;
+        reset_state();
+    }
 }
 
 /** The key-header verdict of this request: missing|wrong|ok|blocked (AC-52). */
@@ -521,16 +553,40 @@ function real_option(string $name)
 }
 
 /**
- * Set Novamira's database switch to off. The only write Nova Gate ever makes
- * to Novamira's options.
+ * Set Novamira's database switch to off and delete its domain option. These are the
+ * only writes Nova Gate makes to Novamira's options: when the first key is added
+ * (add_key()), and again whenever it finds the switch on while the gate is active
+ * (self_heal(), and heal_added_switch() on add_option_) (sr1015-t2-02-06).
  */
 function force_switch_off(): void
 {
     with_real_options(static function (): void {
         update_option(NOVAMIRA_ENABLED, '0');
         delete_option(NOVAMIRA_DOMAIN);
+        // v2-c1: a persistent object cache can hold '1' (and a domain) while the row is '0'
+        // (and absent). update_option() then changes no row and returns before its cache
+        // write, and delete_option() finds no row: both leave the stale copy. Drop it.
+        if (get_option(NOVAMIRA_ENABLED, false) !== '0' || get_option(NOVAMIRA_DOMAIN, false) !== false) {
+            forget_switch_cache();
+        }
     });
     reset_state();
+}
+
+/** Drop every cached copy of Novamira's two options; the next read comes from the database (v2-c1). */
+function forget_switch_cache(): void
+{
+    foreach ([NOVAMIRA_ENABLED, NOVAMIRA_DOMAIN, 'alloptions', 'notoptions'] as $key) {
+        wp_cache_delete($key, 'options');
+    }
+}
+
+/** v2-c1: once the gate is inactive its read filter passes the cache through, so drop it. */
+function forget_switch_cache_if_inactive(): void
+{
+    if (!is_active()) {
+        forget_switch_cache();
+    }
 }
 
 /**

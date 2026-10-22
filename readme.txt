@@ -5,7 +5,7 @@ Requires at least: 6.9
 Tested up to: 7.1
 Requires PHP: 8.0
 Requires Plugins: novamira
-Stable tag: 0.2.2
+Stable tag: 0.2.3
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -17,7 +17,7 @@ Novamira's AI abilities are a site-wide switch. When it is on, anyone who can au
 
 Nova Gate adds a second lock:
 
-* The real database switch stays **off**.
+* Once a key is added, the real database switch stays **off**.
 * An accepted `X-Nova-Gate-Key` header makes the filtered switch read **on** for that request. Nova Gate still keeps the stored switch off and may save its limiter salt.
 * Settings and WP-CLI can manage up to 20 named stored keys, each removable on its own. `NOVA_GATE_KEY_HASH` has no enforced entry limit.
 * An address that sends 10 wrong keys within 10 minutes is blocked for 15 minutes, also for a right key.
@@ -60,13 +60,13 @@ Stored key configurations keep the gate active even when their rows are not auto
 
 = What is the wrong-try limit? =
 
-An address that sends 10 wrong keys within 10 minutes is blocked for 15 minutes. While blocked, every key header from that address is ignored, **also a right key**, and the status route answers `"key_header": "blocked"`. Novamira's one-time links and a manual open still work for a blocked address. Addresses are never stored in clear text; only a salted hash is kept. Clear every block with the **Clear blocks** button on the settings page or with `wp nova-gate unblock`. Clearing uses the tries lock and counts blocked addresses from a fresh read. On `busy`, the settings page shows an error and CLI exits 1. Nothing is changed; try again in a moment.
+An address that sends 10 wrong keys within 10 minutes is blocked for 15 minutes. A wrong key that waits more than 5 seconds for the tries lock is not counted. So on a slow database, many wrong keys sent at the same moment can go past the limit of 10. A wrong key still never opens the gate, and a blocked address stays blocked. While blocked, every key header from that address is ignored, **also a right key**, and the status route answers `"key_header": "blocked"`. Novamira's one-time links and a manual open still work for a blocked address. Addresses are never stored in clear text; only a salted hash is kept. Clear every block with the **Clear blocks** button on the settings page or with `wp nova-gate unblock`. Clearing uses the tries lock and counts blocked addresses from a fresh read. On `busy`, the settings page shows an error and CLI exits 1. Nothing is changed; try again in a moment.
 
 With the limiter enabled, a matching key must pass a fresh database block check before it is accepted. This check takes no lock. A failed read refuses the key and writes nothing.
 
 The table holds at most 200 entries, and a new address is always counted: to make room, the oldest still-counting entry goes first, and only if every other entry is an active block does the block that ends soonest go. An address with no entry is never blocked, so a flood from many addresses cannot lock your hub out. IPv6 addresses are counted per /64 network. An attacker who keeps changing address can restart their count. Nova Gate generates keys from 256 random bits; imported keys are only as strong as their source.
 
-Three constants in `wp-config.php` tune it: `NOVA_GATE_MAX_TRIES` (3–100; `0` turns it off), `NOVA_GATE_IP_HEADER` (the `$_SERVER` key that holds the real address) and `NOVA_GATE_TRUSTED_PROXIES` (the proxies that may supply it – see the next answer).
+Three constants in `wp-config.php` tune it: `NOVA_GATE_MAX_TRIES` (3–100; `0` turns it off; write an unquoted integer: a quoted value such as `'0'` is ignored and the limit stays at 10), `NOVA_GATE_IP_HEADER` (the `$_SERVER` key that holds the real address) and `NOVA_GATE_TRUSTED_PROXIES` (the proxies that may supply it – see the next answer).
 
 = I am behind a CDN or a reverse proxy. Anything to know? =
 
@@ -92,7 +92,7 @@ Upgrading from v0.2.0? If your `wp-config.php` sets `NOVA_GATE_IP_HEADER`, add `
 
 = Does Nova Gate change Novamira's code? =
 
-No. It filters the two options Novamira reads (`novamira_ai_abilities_enabled` and `novamira_ai_abilities_domain`) with standard WordPress hooks. When the first key is added it also writes once: it sets the switch off and deletes the domain option. Uninstalling does not restore it; Novamira sets it again when you turn it on.
+No. It filters the two options Novamira reads (`novamira_ai_abilities_enabled` and `novamira_ai_abilities_domain`) with standard WordPress hooks. When the first key is added, it sets the switch off and deletes the domain option. It does the same again whenever it finds the switch on while the gate is active. Uninstalling does not restore it; Novamira sets it again when you turn it on.
 
 = Does Nova Gate lock other plugins' MCP routes? =
 
@@ -110,6 +110,14 @@ If a key was set while Nova Gate was active, the database switch is off and stay
 
 If Nova Gate loads after Novamira, its late-boot guard applies only while the gate is active. Without an accepted key or a manual open, it immediately checks and forces an enabled database switch off and returns 404 for these REST paths and their subroutes: `/novamira`, `/mcp/novamira*`, `/mcp/mcp-adapter-default-server`, and `/wp-abilities/v1/abilities/novamira`. Matching is case-insensitive. Here `*` means any remaining characters in that path segment. An accepted key or manual open bypasses the guard, but cannot undo Novamira's earlier switch read. One-time links alone do not bypass it. Every active request also checks the stored switch at `init`. The settings page warns when Nova Gate loads late; the status route reports `"early": false`. Load Nova Gate before Novamira.
 
+= Does the REST prefix matter? =
+
+A plugin that changes the REST prefix should load before Nova Gate. If it loads later, Nova Gate checks the one-time link route again at `init` and at `parse_request`. When the request is no longer that link, Nova Gate locks it from then on. Novamira's own switch read while it loads cannot be undone.
+
+= I use a persistent object cache. Anything to know? =
+
+With a persistent object cache, a cached switch "on" can stay behind when the gate becomes inactive without Nova Gate's own key removal. Examples: you remove `NOVA_GATE_KEY_HASH` from `wp-config.php`, or you delete the key options in the database directly. Self-heal does not run while the gate is inactive. Flush the object cache after such a change.
+
 = Does Novamira's OAuth connection still work? =
 
 Newer Novamira versions add a second endpoint, `/wp-json/mcp/novamira-oauth`, for clients that sign in with OAuth and cannot send a custom header. Novamira registers it only while its switch is on, so under Nova Gate it exists only during a manual open (or for requests that carry the key). Open the gate from wp-admin first; the connection stops when the timer ends.
@@ -119,6 +127,14 @@ Newer Novamira versions add a second endpoint, `/wp-json/mcp/novamira-oauth`, fo
 Not yet.
 
 == Changelog ==
+
+= 0.2.3 =
+* Hardening and test release; no new settings. Sites on 0.2.2 can update without changes.
+* Key labels lose control characters (ESC, newline, tab and similar) when they are added, and `wp nova-gate key list` prints older labels without them.
+* The settings page refuses a POST from a user without `manage_options` (403) before it reads the form.
+* A one-time link request is locked when a plugin that loads after Nova Gate changes the REST prefix and the request is no longer that link.
+* With a persistent object cache, self-heal also clears a cached switch "on" that the database no longer holds, and removing the last key clears Novamira's cached options.
+* Docs: `NOVA_GATE_MAX_TRIES` must be an unquoted integer; when Nova Gate writes to Novamira's options; a note for sites with a persistent object cache.
 
 = 0.2.2 =
 * Docs and settings page only; no change to how the gate works.

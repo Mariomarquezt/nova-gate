@@ -1,6 +1,6 @@
 {
     "name": "monkeywebs/nova-gate",
-    "description": "Nova Gate – Access Lock for Novamira. Keeps Novamira's AI abilities off and opens them for one request at a time when it carries the right key.",
+    "description": "Nova Gate – Access Lock for Novamira. Keeps Novamira's AI abilities off for everyone and opens them for a request that carries a right key. An admin can also open them for a set time.",
     "type": "wordpress-plugin",
     "license": "GPL-2.0-or-later",
     "homepage": "https://monkeywebs.com/",

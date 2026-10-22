@@ -58,11 +58,17 @@ final class Admin
      */
     public function handle_page_post(): void
     {
-        if (!isset($_POST['nova_gate_action'])) {
+        // sr1015-t2-02-d2-02: the capability check comes before any read of $_POST. WordPress
+        // already refuses this screen without manage_options; if it is reached anyway, a POST
+        // gets a 403 and a plain view stays a no-op.
+        if (!current_user_can('manage_options')) {
+            if (isset($_SERVER['REQUEST_METHOD']) && 'POST' === $_SERVER['REQUEST_METHOD']) {
+                wp_die(esc_html__('You are not allowed to do this.', 'nova-gate'), '', ['response' => 403]);
+            }
             return;
         }
-        if (!current_user_can('manage_options')) {
-            wp_die(esc_html__('You are not allowed to do this.', 'nova-gate'), '', ['response' => 403]);
+        if (!isset($_POST['nova_gate_action'])) {
+            return;
         }
 
         $action = sanitize_key((string) wp_unslash($_POST['nova_gate_action']));

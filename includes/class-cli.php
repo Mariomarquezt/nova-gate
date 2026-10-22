@@ -17,6 +17,8 @@ if (!defined('ABSPATH') || !defined('WP_CLI') || !WP_CLI) {
     exit;
 }
 
+require_once __DIR__ . '/class-label.php';
+
 /**
  * Nova Gate: lock Novamira's AI abilities behind X-Nova-Gate-Key.
  */
@@ -195,7 +197,8 @@ final class CLI_Keys
         foreach (list_keys() as $id => $key) {
             $rows[] = [
                 'id'      => (string) $id,
-                'label'   => $key['label'],
+                // sr1015-t2-02-d3-01: a row stored before labels were cleaned may still hold control characters.
+                'label'   => Label::strip_controls($key['label']),
                 'created' => $key['created'] > 0 ? Admin::local_time((int) $key['created']) : 'before v0.2.0',
             ];
         }

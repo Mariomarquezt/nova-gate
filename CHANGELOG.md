@@ -5,6 +5,37 @@ All notable changes to Nova Gate are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.2.3] - 2026-10-22
+
+Hardening and test release. No new settings; sites on 0.2.2 can update without changes.
+
+### Changed
+
+- A key label loses its control characters (ESC, newline, tab, NUL, DEL and U+0080–U+009F) when
+  it is added. `wp nova-gate key list` also prints older stored labels without them, so a label
+  cannot change the terminal.
+- A POST to the settings page by a user without `manage_options` now gets a 403. Before, it was
+  ignored when the form field was missing.
+- A key label that is not valid UTF-8 also loses every raw byte from 0x80 to 0x9F.
+- A one-time link request is locked when a plugin that loads after Nova Gate changes the REST
+  prefix and the request is no longer that link. Nova Gate checks again at `init` and at
+  `parse_request`.
+- With a persistent object cache, self-heal now also clears a cached switch "on" that the
+  database no longer holds. Removing the last key clears Novamira's cached options too.
+
+### Documentation
+
+- `NOVA_GATE_MAX_TRIES` must be an unquoted integer. A quoted value such as `'0'` is ignored and
+  the limit stays at 10.
+- Nova Gate writes to Novamira's options when the first key is added and again whenever it finds
+  the switch on while the gate is active. The plugin and composer descriptions now name the timed
+  manual open. On a slow database, wrong keys that wait too long for the tries lock are not counted.
+- With a persistent object cache, a cached switch "on" can stay behind when the gate becomes
+  inactive without Nova Gate's own key removal (for example, `NOVA_GATE_KEY_HASH` removed from
+  `wp-config.php`). Flush the object cache after such a change.
+
 ## [0.2.2] - 2026-10-17
 
 Docs and settings page only. No change to how the gate works.

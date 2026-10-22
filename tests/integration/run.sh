@@ -84,6 +84,9 @@ opt_exists() { # name -> yes|no ; any other CLI failure -> cli-error (fx-18: a F
 }
 opt_autoload() { sql "SELECT autoload FROM wp_options WHERE option_name='$1'"; }
 keys_json() { wpq option get nova_gate_keys --format=json 2>/dev/null; }
+# sr1015-t4-03-11: a failed read prints nothing, and two empty reads compare equal. A snapshot
+# used for "nothing changed" must be a non-empty JSON object first.
+keys_snapshot_ok() { php -r '$d = json_decode($argv[1], true); echo is_array($d) && $d !== [] ? "yes" : "no";' "$1"; }
 key_field() { # id field  -> value from nova_gate_keys
     keys_json > "$TMP/keys.json"
     php -r '$d = json_decode((string) file_get_contents($argv[1]), true); echo isset($d[$argv[2]][$argv[3]]) ? (string) $d[$argv[2]][$argv[3]] : "<absent>";' "$TMP/keys.json" "$1" "$2"
@@ -242,6 +245,13 @@ add_action('send_headers', static function (): void {
         header('X-Nova-Gate-State: ' . NovaGate\state());
     }
 });
+// sr1015-t4-03-07: WordPress refuses a non-string rest_route with wp_die() inside
+// parse_request, before send_headers runs. Set the same header first, so that answer carries it.
+add_action('parse_request', static function (): void {
+    if (!headers_sent() && function_exists('NovaGate\\state')) {
+        header('X-Nova-Gate-State: ' . NovaGate\state());
+    }
+}, 0);
 
 add_action('admin_post_nova_gate_test_nonce', static function (): void {
     if (!current_user_can('manage_options')) { wp_die('no', '', ['response' => 403]); }
@@ -302,6 +312,7 @@ ADMIN_ID="$(wpq user get "$ADMIN_USER" --field=ID | tr -d '[:space:]')"
 check "plugins active" "nova-gate novamira" "$(wpq plugin list --status=active --field=name | tr -d '\r' | sort | tr '\n' ' ' | sed 's/ $//')"
 check "NOVA_GATE_IP_HEADER is set for the test site" "HTTP_X_TEST_IP" "$(wpq config get NOVA_GATE_IP_HEADER | tr -d '[:space:]')"
 check "wpx reports a failing command with exit 1" "1" "$(wpx nova-gate no-such-command)"
+check_contains "wpx: the exit 1 is WP-CLI's refusal, not a crash (sr1015-t4-03-11)" "is not a registered subcommand" "$TMP/wpx.err"
 
 # ------------------------------------------------------------------------------ AC-28
 echo "== AC-28 load order"
@@ -419,7 +430,7 @@ echo "== AC-52 status route (changes AC-21)"
 status s21
 check "AC-21 200 without login" "200" "$CODE"
 check "AC-52 exactly the four keys" "nova_gate,active,early,key_header" "$(json_keys "$TMP/s21.body")"
-check "AC-63 nova_gate version 0.2.2" "0.2.2" "$(json_get "$TMP/s21.body" nova_gate)"
+check "AC-63 nova_gate version 0.2.3" "0.2.3" "$(json_get "$TMP/s21.body" nova_gate)"
 check "AC-21 active true" "true" "$(json_get "$TMP/s21.body" active)"
 check "AC-21 key_header missing" "missing" "$(json_get "$TMP/s21.body" key_header)"
 check "AC-21 Cache-Control no-store" "no-store" "$(header_value "$TMP/s21.head" Cache-Control)"
@@ -544,6 +555,7 @@ clear_tries
 # ------------------------------------------------------------------------------ AC-17
 echo "== AC-17 permissions and CSRF"
 KEYS_BEFORE="$(keys_json)"
+check "AC-17 setup: the key snapshot is a non-empty JSON object (sr1015-t4-03-11)" "yes" "$(keys_snapshot_ok "$KEYS_BEFORE")"
 req c17a POST "$BASE/wp-admin/options-general.php?page=nova-gate" -b "$JAR" --data-urlencode "nova_gate_action=add" --data-urlencode "nova_gate_label=x"
 check "AC-17 add without nonce is refused (403)" "403" "$CODE"
 check "AC-17 keys unchanged without nonce" "$KEYS_BEFORE" "$(keys_json)"
@@ -722,6 +734,95 @@ check "AC-18 database switch healed back to 0" "0" "$(db_enabled)"
 check "AC-18 domain option deleted" "0" "$(db_domain_rows)"
 mcp m18
 check "AC-18 MCP -> 404 after heal" "404" "$CODE"
+
+# sr1015-t4-03-d3-01: the AC-18 setup is healed by a home request before MCP is asked, so the
+# locked read of the switch is never isolated there. Here the FIRST request after the raw write
+# is a keyless MCP request: with the switch and a matching domain in the database, only the
+# gate's locked read keeps Novamira from registering MCP while it loads.
+sr1015_arm() { # raw switch 1 + matching domain row, written to the database (no WordPress boot)
+    sql "INSERT INTO wp_options (option_name, option_value, autoload) VALUES ('novamira_ai_abilities_domain', 'localhost', 'yes') ON DUPLICATE KEY UPDATE option_value='localhost'" >/dev/null
+    db_set_enabled_raw 1 >/dev/null
+}
+echo "== SR1015 locked read with the raw switch on (sr1015-t4-03-d3-01)"
+sr1015_arm
+check "SR1015 d3-01 setup: raw database switch is 1" "1" "$(db_enabled)"
+check "SR1015 d3-01 setup: domain row present" "1" "$(db_domain_rows)"
+mcp sr1015_first
+check "SR1015 d3-01 first request (keyless MCP, raw switch on) -> 404" "404" "$CODE"
+check "SR1015 d3-01 first request (keyless MCP, raw switch on) -> rest_no_route" "rest_no_route" "$(json_get "$TMP/sr1015_first.body" code)"
+check_gate_not_open "SR1015 d3-01 first request (keyless MCP, raw switch on): the gate state is not open" sr1015_first
+check "SR1015 d3-01 that same request repaired the switch (0)" "0" "$(db_enabled)"
+check "SR1015 d3-01 that same request deleted the domain row" "0" "$(db_domain_rows)"
+
+# sr1015-t4-03-07: more request forms over real WordPress. Every keyless request is armed first,
+# so an MCP answer would mean the gate let the raw switch through while Novamira loaded.
+# Not covered here (they need another wp-env config): subdirectory homes, custom REST prefixes.
+echo "== SR1015 route forms with the raw switch on (sr1015-t4-03-07)"
+sr1015_deny() { # name label url  (armed, keyless: a real answer, not 200, no MCP answer)
+    sr1015_arm
+    req "$1" POST "$3" -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+    check_http_not200 "SR1015 07 $2 without key is not 200" "$CODE"
+    check_http_not_contains "SR1015 07 $2 without key gives no MCP answer" '"fixture":"mcp"' "$TMP/$1.body" "$CODE"
+}
+# rest_route as an array: Nova Gate resolves no route (locked); WordPress refuses a non-string rest_route.
+sr1015_deny sr1015_arr "index.php?rest_route[]=/mcp/novamira" "$BASE/index.php?rest_route%5B%5D=/mcp/novamira"
+check_gate_not_open "SR1015 07 index.php?rest_route[]=/mcp/novamira: the gate state is not open" sr1015_arr
+# Case variants: WordPress matches REST routes without regard to case.
+sr1015_deny sr1015_case1 "/wp-json/MCP/Novamira" "$BASE/wp-json/MCP/Novamira"
+check_gate_not_open "SR1015 07 /wp-json/MCP/Novamira: the gate state is not open" sr1015_case1
+sr1015_deny sr1015_case2 "/wp-json/mcp/NOVAMIRA" "$BASE/wp-json/mcp/NOVAMIRA"
+check_gate_not_open "SR1015 07 /wp-json/mcp/NOVAMIRA: the gate state is not open" sr1015_case2
+sr1015_deny sr1015_case3 "index.php?rest_route=/MCP/Novamira" "$BASE/index.php?rest_route=/MCP/Novamira"
+check_gate_not_open "SR1015 07 index.php?rest_route=/MCP/Novamira: the gate state is not open" sr1015_case3
+# Encoded slashes: in the path (the web server may answer before WordPress) and in rest_route.
+sr1015_deny sr1015_enc1 "/wp-json/mcp%2Fnovamira" "$BASE/wp-json/mcp%2Fnovamira"
+# The web server may refuse an encoded slash in the path itself (Apache: AllowEncodedSlashes
+# Off) before WordPress runs; then no gate header exists. Pass only for a locked gate header or
+# for that web-server 404; anything else fails.
+if [ -n "$(gate_state sr1015_enc1)" ]; then
+    check_gate_not_open "SR1015 07 /wp-json/mcp%2Fnovamira: the gate state is not open" sr1015_enc1
+elif [ "$CODE" = "404" ] && grep -qF "was not found on this server" "$TMP/sr1015_enc1.body"; then
+    pass "SR1015 07 /wp-json/mcp%2Fnovamira: refused by the web server before WordPress (404)"
+else
+    fail "SR1015 07 /wp-json/mcp%2Fnovamira: no gate header and no web-server 404" "no gate header and not a web-server 404 (code $CODE)"
+fi
+sr1015_deny sr1015_enc2 "index.php?rest_route=%2Fmcp%2Fnovamira" "$BASE/index.php?rest_route=%2Fmcp%2Fnovamira"
+check_gate_not_open "SR1015 07 index.php?rest_route=%2Fmcp%2Fnovamira: the gate state is not open" sr1015_enc2
+# index.php path-info.
+sr1015_deny sr1015_pi "/index.php/wp-json/mcp/novamira" "$BASE/index.php/wp-json/mcp/novamira"
+check_gate_not_open "SR1015 07 /index.php/wp-json/mcp/novamira: the gate state is not open" sr1015_pi
+# An MCP request nested in a batch body. WordPress answers a batch with 207 and one envelope per
+# nested request. Keyless and armed: Novamira must not have registered MCP, so the nested answer
+# is rest_no_route. With the key (control below) MCP is registered, and WordPress refuses the
+# nested request only because the route does not allow batching (rest_batch_not_allowed).
+SR1015_BATCH='{"requests":[{"method":"POST","path":"/mcp/novamira","body":{"jsonrpc":"2.0","id":1,"method":"tools/list"}}]}'
+sr1015_batch_code() { # file -> the error code of the first nested answer
+    php -r '$d = json_decode((string) file_get_contents($argv[1]), true); echo (string) ($d["responses"][0]["body"]["code"] ?? "<absent>");' "$1"
+}
+sr1015_arm
+req sr1015_batch POST "$BASE/wp-json/batch/v1" -H "Content-Type: application/json" -d "$SR1015_BATCH"
+# sr1015-t4-03-07: a batch always answers 207, so "not 200" could never fail. The outer answer is 207;
+# the nested answer is what the next checks look at.
+check "SR1015 07 batch nesting /mcp/novamira without key: the outer answer is 207 (multi-status)" "207" "$CODE"
+check_http_not_contains "SR1015 07 batch nesting /mcp/novamira without key gives no MCP answer" '"fixture":"mcp"' "$TMP/sr1015_batch.body" "$CODE"
+check "SR1015 07 batch nesting /mcp/novamira without key: nested answer is rest_no_route" "rest_no_route" "$(sr1015_batch_code "$TMP/sr1015_batch.body")"
+check_gate_not_open "SR1015 07 batch nesting /mcp/novamira: the gate state is not open" sr1015_batch
+check "SR1015 07 batch without key repaired the switch (0)" "0" "$(db_enabled)"
+check "SR1015 07 batch without key deleted the domain row" "0" "$(db_domain_rows)"
+req sr1015_batch_ctl POST "$BASE/wp-json/batch/v1" -H "Content-Type: application/json" -H "X-Nova-Gate-Key: $KEY2" -d "$SR1015_BATCH"
+check "SR1015 07 positive control: batch with the key -> 207" "207" "$CODE"
+check "SR1015 07 positive control: batch with the key sees the MCP route (rest_batch_not_allowed)" "rest_batch_not_allowed" "$(sr1015_batch_code "$TMP/sr1015_batch_ctl.body")"
+# Positive controls: with the key, the same forms reach MCP, so the denials above are not vacuous.
+for SR1015_FORM in "wp-json/MCP/Novamira" "index.php?rest_route=%2Fmcp%2Fnovamira" "index.php/wp-json/mcp/novamira"; do
+    req sr1015_ctl POST "$BASE/$SR1015_FORM" -H "Content-Type: application/json" -H "X-Nova-Gate-Key: $KEY2" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+    check "SR1015 07 positive control: /$SR1015_FORM with the key -> 200" "200" "$CODE"
+    check "SR1015 07 positive control: /$SR1015_FORM with the key answers from MCP" "mcp" "$(json_get "$TMP/sr1015_ctl.body" fixture)"
+done
+# Leave the switch as AC-18 left it: 0, no domain row.
+db_set_enabled_raw 0 >/dev/null
+sql "DELETE FROM wp_options WHERE option_name='novamira_ai_abilities_domain'" >/dev/null
+check "SR1015 cleanup: switch 0" "0" "$(db_enabled)"
+check "SR1015 cleanup: no domain row" "0" "$(db_domain_rows)"
 
 # ------------------------------------------------------------------------------ AC-41 .. AC-48, AC-65 wrong-try limit
 echo "== AC-41/42/43/65 wrong-try limit over HTTP (addresses through the test IP header)"
@@ -930,12 +1031,17 @@ check "AC-55 --hash stores that hash" "$(sha256 "$KEY_H3")" "$(key_field hashed 
 mcp m55b -H "X-Nova-Gate-Key: $KEY_H3"
 check "AC-55 the key of the given hash opens" "200" "$CODE"
 KEYS_BEFORE="$(keys_json)"
+check "AC-55 setup: the key snapshot is a non-empty JSON object (sr1015-t4-03-11)" "yes" "$(keys_snapshot_ok "$KEYS_BEFORE")"
 check "AC-55 existing id -> exit 1" "1" "$(wpx nova-gate key add ci)"
 check_contains "AC-55 existing id message" "already exists" "$TMP/wpx.err"
 check "AC-55 bad id (upper case) -> exit 1" "1" "$(wpx nova-gate key add Hub)"
+check_contains "AC-55 bad id (upper case) message" "The key id must be 1 to 40 characters" "$TMP/wpx.err"
 check "AC-55 bad id (underscore) -> exit 1" "1" "$(wpx nova-gate key add a_b)"
+check_contains "AC-55 bad id (underscore) message" "The key id must be 1 to 40 characters" "$TMP/wpx.err"
 check "AC-55 bad id (41 chars) -> exit 1" "1" "$(wpx nova-gate key add "$(printf 'a%.0s' $(seq 1 41))")"
+check_contains "AC-55 bad id (41 chars) message" "The key id must be 1 to 40 characters" "$TMP/wpx.err"
 check "AC-55 bad hash -> exit 1" "1" "$(wpx nova-gate key add badhash --hash=abc)"
+check_contains "AC-55 bad hash message" "The hash must be 64 lower-case hex characters" "$TMP/wpx.err"
 check "AC-55 refusals change nothing" "$KEYS_BEFORE" "$(keys_json)"
 check "AC-55 ids after adds" "laptop,ci,hub-2,hashed" "$(key_ids)"
 
@@ -1061,6 +1167,7 @@ check_contains "INT admin table shows 2027" "<code>2027</code>" "$TMP/int3.html"
 mcp int4 -H "X-Test-IP: 10.9.0.1" -H "X-Nova-Gate-Key: $KEY_D"
 check "INT the first all-digit key still opens after a second add" "200" "$CODE"
 check "INT a duplicate all-digit id is refused" "1" "$(wpx nova-gate key add 2026)"
+check_contains "INT a duplicate all-digit id: refusal message" "already exists" "$TMP/wpx.err"
 check "INT remove the all-digit id by CLI" "0" "$(wpx nova-gate key remove 2026)"
 mcp int5 -H "X-Test-IP: 10.9.0.1" -H "X-Nova-Gate-Key: $KEY_D"
 check "INT the removed all-digit key is locked" "404" "$CODE"
@@ -1182,6 +1289,7 @@ check_http_not_contains "AC-24 constant hash not in page source" "$HASH3" "$TMP/
 check "AC-39 CLI key add refuses with the constant (exit 1)" "1" "$(wpx nova-gate key add viaconst)"
 check_contains "AC-39 CLI message names wp-config" "wp-config.php" "$TMP/wpx.err"
 check "AC-39 CLI key remove refuses with the constant (exit 1)" "1" "$(wpx nova-gate key remove option-key --yes)"
+check_contains "AC-39 CLI key remove message names wp-config" "so keys cannot be changed here" "$TMP/wpx.err"
 check "AC-39 option key untouched" "option-key" "$(key_ids)"
 check "AC-53 status key source wp-config" "wp-config" "$(wpx nova-gate status --format=json >/dev/null; json_get "$TMP/wpx.out" key_source)"
 check "AC-53 status counts the constant hashes" "2" "$(json_get "$TMP/wpx.out" keys)"
@@ -1277,6 +1385,7 @@ check "AC-36 database switch still 0" "0" "$(db_enabled)"
 mcp m15
 check "AC-36 MCP -> 404 (switch off in the database)" "404" "$CODE"
 check "AC-57 open with the gate inactive -> exit 1" "1" "$(wpx nova-gate open)"
+check_contains "AC-57 open with the gate inactive: refusal message" "The gate is inactive (no key configured)" "$TMP/wpx.err"
 check "AC-57 nothing opened" "no" "$(opt_exists nova_gate_open_until)"
 check "AC-53 status with no key: inactive / none / 0" "inactive|none|0" "$(wpx nova-gate status --format=json >/dev/null; echo "$(json_get "$TMP/wpx.out" state)|$(json_get "$TMP/wpx.out" key_source)|$(json_get "$TMP/wpx.out" keys)")"
 req msg_rl GET "$BASE/wp-admin/options-general.php?page=nova-gate&nova_gate_msg=removed_last" -b "$JAR"
@@ -1322,10 +1431,10 @@ sql "DELETE FROM wp_options WHERE option_name='novamira_ai_abilities_domain'" >/
 
 # ------------------------------------------------------------------------------ AC-63 version and docs
 echo "== AC-63 version and docs"
-check "AC-63 plugin header Version 0.2.2" "1" "$(grep -c '^ \* Version: 0.2.2$' nova-gate.php | tr -d ' ')"
-check "AC-63 NOVA_GATE_VERSION 0.2.2" "1" "$(grep -c "define('NOVA_GATE_VERSION', '0.2.2')" nova-gate.php | tr -d ' ')"
-check "AC-63 readme.txt stable tag 0.2.2" "1" "$(grep -c '^Stable tag: 0.2.2$' readme.txt | tr -d ' ')"
-check "AC-63 readme.txt changelog entry" "1" "$(grep -c '^= 0.2.2 =$' readme.txt | tr -d ' ')"
+check "AC-63 plugin header Version 0.2.3" "1" "$(grep -c '^ \* Version: 0.2.3$' nova-gate.php | tr -d ' ')"
+check "AC-63 NOVA_GATE_VERSION 0.2.3" "1" "$(grep -c "define('NOVA_GATE_VERSION', '0.2.3')" nova-gate.php | tr -d ' ')"
+check "AC-63 readme.txt stable tag 0.2.3" "1" "$(grep -c '^Stable tag: 0.2.3$' readme.txt | tr -d ' ')"
+check "AC-63 readme.txt changelog entry" "1" "$(grep -c '^= 0.2.3 =$' readme.txt | tr -d ' ')"
 for f in README.md readme.txt; do
     check_contains "AC-63 $f: several keys" "20" "$f"
     check_contains "AC-63 $f: limit numbers" "10 wrong keys within 10 minutes" "$f"

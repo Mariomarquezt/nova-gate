@@ -6,7 +6,7 @@ minutes); while it is open this way, **every** authenticated caller gets in, als
 application password. Outside an open window, a stolen WordPress application password alone can no
 longer reach Novamira's MCP endpoint.
 
-- Plugin: `nova-gate` · Version 0.2.2 · GPL-2.0-or-later
+- Plugin: `nova-gate` · Version 0.2.3 · GPL-2.0-or-later
 - Requires WordPress 6.9+, PHP 8.0+, and the Novamira plugin
 - Made by [Monkey Webs](https://monkeywebs.com/)
 
@@ -76,8 +76,9 @@ Any accepted key opens the gate. Remove one key and the others keep working.
 Remove the last key and the gate becomes inactive (Novamira's database switch stays off until
 someone turns it on).
 
-Adding the first key writes to the database once: it sets Novamira's switch off and deletes
-Novamira's domain option (`novamira_ai_abilities_domain`). Uninstalling Nova Gate does not restore
+Adding the first key sets Novamira's switch off and deletes Novamira's domain option
+(`novamira_ai_abilities_domain`). Nova Gate does the same again whenever it finds the switch on
+while the gate is active. Uninstalling Nova Gate does not restore
 it; Novamira sets it again itself when you turn the switch on.
 
 - The id is made from the label (`sanitize_title`, cut to 40 characters) and must be unique.
@@ -112,6 +113,9 @@ open from wp-admin still work for a blocked address. Requests without a key head
   addresses cannot lock your hub out.
 - Counting a wrong try takes a separate tries lock. A try that cannot get the lock is not counted
   and cannot open the gate by key. A failed fresh read also refuses the key and writes nothing.
+  A wrong key that waits more than 5 seconds for the tries lock is not counted. So on a slow
+  database, many wrong keys sent at the same moment can go past the limit of 10. A wrong key still
+  never opens the gate, and a blocked address stays blocked.
 - With the limiter enabled, a matching key must pass a fresh database block check before it is
   accepted. This check takes no lock. A failed read refuses the key and writes nothing.
 - Clear every block from **Settings → Nova Gate → Clear blocks**, or with `wp nova-gate unblock`.
@@ -126,6 +130,9 @@ define( 'NOVA_GATE_MAX_TRIES', 10 );                          // 3–100; 0 turn
 define( 'NOVA_GATE_IP_HEADER', 'HTTP_CF_CONNECTING_IP' );     // $_SERVER key with the real address
 define( 'NOVA_GATE_TRUSTED_PROXIES', '203.0.113.10, 2001:db8::/32' ); // your proxies
 ```
+
+`NOVA_GATE_MAX_TRIES` must be an unquoted integer. The integer `0` turns the limit off. A quoted
+value such as `'0'` or `'5'` is ignored, and the limit stays at 10.
 
 **Trusted proxies.** `NOVA_GATE_IP_HEADER` is used only when the request comes from a proxy you
 listed: `REMOTE_ADDR` must match an entry of `NOVA_GATE_TRUSTED_PROXIES` (a comma list of IPv4/IPv6
@@ -279,7 +286,7 @@ wp nova-gate unblock                              # forget every wrong try and b
 `GET /wp-json/nova-gate/v1/status` needs no login and answers:
 
 ```json
-{ "nova_gate": "0.2.2", "active": true, "early": true, "key_header": "missing" }
+{ "nova_gate": "0.2.3", "active": true, "early": true, "key_header": "missing" }
 ```
 
 - `active` – a key configuration is present, even if empty or invalid. This does not mean any key
@@ -388,7 +395,15 @@ Multisite networks. IP allow-lists, an audit log, a settings field for the limit
 
 ## Limits
 
-- No test runs with a persistent object cache.
+- The persistent object cache checks use a test-only file cache drop-in, not Redis or Memcached.
+- With a persistent object cache, a cached switch "on" can stay behind when the gate becomes
+  inactive without Nova Gate's own key removal. Examples: you remove `NOVA_GATE_KEY_HASH` from
+  `wp-config.php`, or you delete the key options in the database directly. Self-heal does not run
+  while the gate is inactive. Flush the object cache after such a change.
+- A plugin that changes the REST prefix should load before Nova Gate. If it loads later, Nova Gate
+  checks the one-time link route again at `init` and at `parse_request`. When the request is no
+  longer that link, Nova Gate locks it from then on. Novamira's own switch read while it loads
+  cannot be undone.
 - The integration suite uses a frozen Novamira test double, checked by hand against real Novamira
   1.8–1.12.
 - The database lock's concurrency is reasoned, not proven by a race test in every case.

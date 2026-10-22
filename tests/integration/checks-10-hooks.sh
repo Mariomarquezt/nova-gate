@@ -43,6 +43,35 @@ else
 fi
 clear_tries
 
+# fx-23: NOVA_GATE_IP_HEADER undefined. The real peer is a trusted proxy here (.wp-env.json), so
+# only the IP-header read in includes/hooks.php client_address()
+# `defined('NOVA_GATE_IP_HEADER') ? constant('NOVA_GATE_IP_HEADER') : null` stops rotating
+# X-Test-IP values from counting as new addresses: expect ONE tries entry. No X-Forwarded-For
+# here: the wp-env web server itself turns that header into REMOTE_ADDR before PHP runs.
+sleep 3 # PHP opcache re-reads a changed wp-config.php only after ~2 s (revalidate_freq)
+status hooks-iph-ctl-1 -H 'X-Test-IP: 10.92.1.1' -H 'X-Nova-Gate-Key: wrong'
+status hooks-iph-ctl-2 -H 'X-Test-IP: 10.92.1.2' -H 'X-Nova-Gate-Key: wrong'
+check 'fx-23 positive control: with NOVA_GATE_IP_HEADER, two test addresses make two entries' 2 "$(tries_count)"
+clear_tries
+HOOK_IPH_WANT="$(php -r '$c = json_decode((string) file_get_contents(".wp-env.json"), true); echo (string) ($c["config"]["NOVA_GATE_IP_HEADER"] ?? "");')"
+check 'fx-23 setup: .wp-env.json sets NOVA_GATE_IP_HEADER' yes "$([ -n "$HOOK_IPH_WANT" ] && echo yes || echo no)"
+check 'fx-23 setup: NOVA_GATE_IP_HEADER is set before the test' "$HOOK_IPH_WANT" "$(wpq config get NOVA_GATE_IP_HEADER | tr -d '[:space:]')"
+wpq config delete NOVA_GATE_IP_HEADER >/dev/null 2>&1
+sleep 3 # PHP opcache re-reads a changed wp-config.php only after ~2 s (revalidate_freq)
+check 'fx-23 setup: NOVA_GATE_IP_HEADER is undefined' no "$(wpq eval 'echo defined("NOVA_GATE_IP_HEADER") ? "yes" : "no";' | tail -1 | tr -d '[:space:]')"
+for HOOK_I in 1 2 3 4 5; do
+    status "hooks-iph-$HOOK_I" -H "X-Test-IP: 10.92.2.$HOOK_I" -H 'X-Nova-Gate-Key: wrong'
+    check "fx-23 undefined IP header: wrong try $HOOK_I answered" "200|wrong" "$CODE|$(json_get "$TMP/hooks-iph-$HOOK_I.body" key_header)"
+done
+check 'fx-23 undefined IP header: rotating X-Test-IP makes ONE tries entry' 1 "$(tries_count)"
+check 'fx-23 undefined IP header: that one entry counted all 5 wrong tries' 5 "$(tries_sum_n)"
+# Restore the constant exactly as .wp-env.json sets it, and prove WordPress reads it again.
+wpq config set NOVA_GATE_IP_HEADER "$HOOK_IPH_WANT" --type=constant >/dev/null
+sleep 3 # PHP opcache re-reads a changed wp-config.php only after ~2 s (revalidate_freq)
+check 'fx-23 restore: wp-config.php holds NOVA_GATE_IP_HEADER as .wp-env.json sets it' "$HOOK_IPH_WANT" "$(wpq config get NOVA_GATE_IP_HEADER | tr -d '[:space:]')"
+check 'fx-23 restore: WordPress reads NOVA_GATE_IP_HEADER again' "$HOOK_IPH_WANT" "$(wpq eval 'echo defined("NOVA_GATE_IP_HEADER") ? constant("NOVA_GATE_IP_HEADER") : "<undefined>";' | tail -1 | tr -d '[:space:]')"
+clear_tries
+
 # fx-02/fx-03: seed a real enabled-at-load route, without a CLI boot healing the
 # switch between the raw write and HTTP. Novamira also requires the domain row.
 wpq option update nova_gate_test_late 1 >/dev/null

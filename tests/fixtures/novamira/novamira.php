@@ -15,6 +15,13 @@
  *
  * Test-only addition (v0.2.1, not in real Novamira): the `novamira/v1/fixture-run` route writes the
  * option `nova_gate_fixture_ran`, so the suite can prove a locked request cannot execute anything.
+ *
+ * Test-only additions (sr1015-t4-03-08, not in real Novamira and not copied from it): one route
+ * for each other surface form that Nova Gate's late-load guard treats as Novamira
+ * (`/mcp/novamira<suffix>`, a subroute of `/mcp/novamira`, `/mcp/mcp-adapter-default-server`,
+ * `/wp-abilities/v1/abilities/novamira/...`). Like the runtime routes above they always exist
+ * and answer only when the switch is on at call time, so the suite can prove each surface locked
+ * over real HTTP.
  */
 
 declare(strict_types=1);
@@ -109,6 +116,33 @@ add_action('rest_api_init', static function (): void {
             update_option('nova_gate_fixture_ran', time());
             return new WP_REST_Response(['fixture' => 'fixture-run', 'ran' => true], 200);
         },
+        'permission_callback' => '__return_true',
+    ]);
+});
+
+// sr1015-t4-03-08: test-only routes for the other surface forms the gate guards (see the header).
+// Names are invented for the tests; the gate covers them by pattern, not by name.
+add_action('rest_api_init', static function (): void {
+    register_rest_route('mcp', '/novamira-fixture-alias', [
+        'methods' => WP_REST_Server::ALLMETHODS,
+        'callback' => novamira_fixture_runtime_route('mcp-alias'),
+        'permission_callback' => '__return_true',
+    ]);
+    register_rest_route('mcp', '/novamira/fixture-sub', [
+        'methods' => WP_REST_Server::ALLMETHODS,
+        'callback' => novamira_fixture_runtime_route('mcp-subroute'),
+        'permission_callback' => '__return_true',
+    ]);
+    register_rest_route('mcp', '/mcp-adapter-default-server', [
+        'methods' => WP_REST_Server::ALLMETHODS,
+        'callback' => novamira_fixture_runtime_route('mcp-default-server'),
+        'permission_callback' => '__return_true',
+    ]);
+    // Registered at the default priority, before core's own wp-abilities/v1 routes (priority 99),
+    // so WordPress dispatches this path to the double.
+    register_rest_route('wp-abilities/v1', '/abilities/novamira/fixture-ability/run', [
+        'methods' => WP_REST_Server::CREATABLE,
+        'callback' => novamira_fixture_runtime_route('wp-ability-run'),
         'permission_callback' => '__return_true',
     ]);
 });

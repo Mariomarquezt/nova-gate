@@ -14,6 +14,8 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
+require_once __DIR__ . '/class-label.php';
+
 const DEFAULT_KEY_ID = 'default';
 
 /** The name of the lock (includes/lock.php) around every read-modify-write of the key table. */
@@ -56,7 +58,10 @@ function add_key(string $id, string $label, ?string $hash = null)
         return new \WP_Error('bad_hash', __('The hash must be 64 lower-case hex characters (SHA-256).', 'nova-gate'));
     }
 
-    $label = trim($label);
+    // sr1015-t2-02-d3-01: no control characters (ESC, newline, NUL, DEL, C1) in a stored label;
+    // `wp nova-gate key list` prints it to a terminal. Before the empty check and the cut, so
+    // a label of only control characters falls back to the id.
+    $label = trim(Label::strip_controls($label));
     if ($label === '') {
         $label = $id;
     }
