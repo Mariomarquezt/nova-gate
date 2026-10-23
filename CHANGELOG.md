@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added Update URI header so WordPress never offers a wordpress.org plugin as an update.
+
 ## [0.2.3] - 2026-10-22
 
 Hardening and test release. No new settings; sites on 0.2.2 can update without changes.

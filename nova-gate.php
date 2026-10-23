@@ -2,6 +2,7 @@
 /**
  * Plugin Name: Nova Gate – Access Lock for Novamira
  * Plugin URI: https://monkeywebs.com/
+ * Update URI: https://github.com/Mariomarquezt/nova-gate
  * Description: Keeps Novamira's AI abilities off for everyone and opens them for a request that carries a right X-Nova-Gate-Key header. An admin can also open them for a set time. Independent add-on, not made by Novamira.
  * Version: 0.2.3
  * Requires at least: 6.9
